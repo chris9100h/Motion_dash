@@ -763,6 +763,14 @@
     }
     .garage-state .indicator.closed { background: var(--ok); box-shadow: 0 0 14px var(--ok), 0 0 0 1px rgba(0,0,0,0.5) inset; }
     .garage-state .indicator.open { background: var(--alert); box-shadow: 0 0 14px var(--alert), 0 0 0 1px rgba(0,0,0,0.5) inset; }
+    .garage-state .word.moving { color: var(--warn); }
+    .garage-state .word.obstructed { color: var(--alert); }
+    .garage-state .indicator.moving { background: var(--warn); box-shadow: 0 0 14px var(--warn), 0 0 0 1px rgba(0,0,0,0.5) inset; }
+    .garage-state .indicator.obstructed {
+      background: var(--alert);
+      box-shadow: 0 0 18px var(--alert), 0 0 0 1px rgba(0,0,0,0.5) inset;
+      animation: pulse-led 1.4s ease-in-out infinite;
+    }
     .garage-meta {
       font-family: var(--mono);
       font-size: 11px;
@@ -890,6 +898,17 @@
       color: var(--ok);
       border-color: rgba(156, 176, 112, 0.32);
       background: rgba(156, 176, 112, 0.06);
+    }
+    .ev-room.state-moving {
+      color: var(--warn);
+      border-color: var(--line2);
+      background: var(--copper-dim);
+    }
+    .ev-room.state-obstructed {
+      color: var(--alert);
+      border-color: var(--alert);
+      background: rgba(220, 90, 46, 0.14);
+      font-weight: 600;
     }
 
     /* Event filter dropdown */
@@ -1517,6 +1536,11 @@
         <div id="notify-sensors"></div>
         <div class="set-hint">Same start and end time = all day. Notifications arrive even when the dashboard is closed.</div>
       </div>
+      <div class="set-section">
+        <div class="set-label">Garage</div>
+        <div id="notify-garage"></div>
+        <div class="set-hint">Push, wenn das Tor so lange offen steht (danach alle 30 Min erneut, max. 8×), sofort bei „blockiert“ und noch einmal, wenn es danach wieder zu ist.</div>
+      </div>
       <div class="set-status" id="set-status"></div>
       <button class="set-save" onclick="saveSettings()">Save</button>
     </div>
@@ -1542,7 +1566,25 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
 let currentUser = null;
 let events = [];
 let heatDays = 1;
+
+// Letzte Meldung je Sensor: { presence, at }.
+// Das Sensor-Skript schreibt nur presence=true (kein "Bewegung vorbei"),
+// daher gilt ein Sensor nur so lange als aktiv, wie seine letzte Bewegung
+// jünger als ACTIVE_WINDOW_MS ist. Ein presence=false beendet es sofort.
 const lastState = {};
+const ACTIVE_WINDOW_MS = 2 * 60 * 1000;
+
+function noteSensorState(e) {
+  const prev = lastState[e.sensor_id];
+  if (prev && new Date(prev.at) > new Date(e.created_at)) return;
+  lastState[e.sensor_id] = { presence: e.presence, at: e.created_at };
+}
+
+function isSensorActive(sid) {
+  const st = lastState[sid];
+  if (!st || !st.presence) return false;
+  return Date.now() - new Date(st.at).getTime() < ACTIVE_WINDOW_MS;
+}
 
 // ── Uhr ──────────────────────────────────────────────────────────────────────
 function updateClock() {
@@ -1664,7 +1706,7 @@ function updateSensorCards() {
     const todayEvts  = sensorEvts.filter(e => new Date(e.created_at) >= todayStart);
     const latest     = sensorEvts[0];
 
-    const isActive = lastState[sid] === true;
+    const isActive = isSensorActive(sid);
 
     const row  = document.getElementById(`sc-${id}`);
     const pill = document.getElementById(`pill-${id}`);
@@ -1740,7 +1782,7 @@ function updateMetrics() {
   }
 
   // Overall status
-  const activeCount = Object.values(lastState).filter(v => v === true).length;
+  const activeCount = Object.keys(SENSORS).filter(id => isSensorActive(parseInt(id))).length;
   const led  = document.getElementById('overall-led');
   const word = document.getElementById('overall-word');
   document.getElementById('active-count').textContent = activeCount;
@@ -1787,7 +1829,7 @@ function renderEvents(newId = null) {
       <div class="event-row${isNew ? ' new' : ''}">
         <div class="ev-dot" style="background:${s?.hex || '#888'};color:${s?.hex || '#888'}"></div>
         <span class="ev-time">${t}</span>
-        <span class="ev-name">${s?.name || e.sensor_name}</span>
+        <span class="ev-name">${s?.name || esc(e.sensor_name)}</span>
       </div>`;
   }).join('') || `<div class="empty-state">No events</div>`;
 }
@@ -1836,19 +1878,44 @@ function setHeatRange(btn, days) {
 }
 
 // ── Initial load ─────────────────────────────────────────────────────────────
+const HISTORY_DAYS = 7;          // so weit reicht die 7-Tage-Heatmap (und die DB hält 7 Tage)
+const MAX_EVENTS   = 20000;      // Sicherheitsgrenze gegen Endlos-Laden
+
+// Lädt alle Bewegungen seit `since`, seitenweise (Supabase liefert pro Anfrage max. ~1000 Zeilen).
+async function fetchPresenceSince(since) {
+  const PAGE = 1000;
+  let all = [];
+  while (all.length < MAX_EVENTS) {
+    const { data, error } = await sb
+      .from('motion_events')
+      .select('id, sensor_id, sensor_name, room, presence, created_at')
+      .eq('presence', true)
+      .gte('created_at', since)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(all.length, all.length + PAGE - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    all = all.concat(data);
+    if (data.length < PAGE) break;
+  }
+  return all;
+}
+
+function pruneOldEvents() {
+  const cutoff = Date.now() - HISTORY_DAYS * 86400000;
+  while (events.length && new Date(events[events.length - 1].created_at).getTime() < cutoff) events.pop();
+}
+
 async function loadInitial() {
-  const since = new Date(Date.now() - 7 * 86400000).toISOString();
+  const since = new Date(Date.now() - HISTORY_DAYS * 86400000).toISOString();
 
-  const { data, error } = await sb
-    .from('motion_events')
-    .select('*')
-    .eq('presence', true)
-    .gte('created_at', since)
-    .order('created_at', { ascending: false })
-    .limit(500);
-
-  if (error) { console.error('Load error:', error); return; }
-  events = data || [];
+  try {
+    events = await fetchPresenceSince(since);
+  } catch (error) {
+    console.error('Load error:', error);
+    return;
+  }
 
   const { data: allLast } = await sb
     .from('motion_events')
@@ -1856,15 +1923,7 @@ async function loadInitial() {
     .order('created_at', { ascending: false })
     .limit(50);
 
-  if (allLast) {
-    const seen = new Set();
-    allLast.forEach(e => {
-      if (!seen.has(e.sensor_id)) {
-        lastState[e.sensor_id] = e.presence;
-        seen.add(e.sensor_id);
-      }
-    });
-  }
+  if (allLast) allLast.forEach(noteSensorState);
 
   updateMetrics();
   updateSensorCards();
@@ -1894,11 +1953,11 @@ function setConnState(state) {
 
 function handleRealtimeInsert(payload) {
   const e = payload.new;
-  lastState[e.sensor_id] = e.presence;
+  noteSensorState(e);
 
   if (e.presence && !events.some(x => x.id === e.id)) {
     events.unshift(e);
-    if (events.length > 500) events.pop();
+    pruneOldEvents();
   }
 
   updateMetrics();
@@ -1965,6 +2024,11 @@ function setupConnectionWatchdog() {
     }
   }, 60000);
 
+  // ACTIVE läuft nach ACTIVE_WINDOW_MS ohne neue Meldung ab — Anzeige regelmäßig nachziehen
+  setInterval(() => {
+    if (!document.hidden) { updateSensorCards(); updateMetrics(); }
+  }, 10000);
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
     loadInitial();
@@ -1980,11 +2044,32 @@ let doorStatus = {};
 let doorEvents = [];
 let activeDoorFilter = 'all';
 
+// Alle Zustände, die die Edge Function door-event schreibt.
+// tone steuert die Farbe: closed = grün, open = rot, moving = orange, obstructed = rot pulsierend
+const DOOR_STATES = {
+  open:       { label: 'open',    tone: 'open' },
+  closed:     { label: 'closed',  tone: 'closed' },
+  opening:    { label: 'opening', tone: 'moving' },
+  closing:    { label: 'closing', tone: 'moving' },
+  stopped:    { label: 'stopped', tone: 'moving' },
+  obstructed: { label: 'blocked', tone: 'obstructed' },
+};
+const TONE_COLOR = { open: 'var(--alert)', closed: 'var(--ok)', moving: 'var(--warn)', obstructed: 'var(--alert)', unknown: 'var(--muted)' };
+
+function doorState(state) {
+  return DOOR_STATES[state] || { label: state || '–', tone: 'unknown' };
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
 function buildDoorFilterBar() {
   document.getElementById('door-filter-bar').innerHTML =
     `<button class="filter-btn active" onclick="setDoorFilter(this,'all')">All</button>
      <button class="filter-btn" onclick="setDoorFilter(this,'open')">open</button>
-     <button class="filter-btn" onclick="setDoorFilter(this,'closed')">closed</button>`;
+     <button class="filter-btn" onclick="setDoorFilter(this,'closed')">closed</button>
+     <button class="filter-btn" onclick="setDoorFilter(this,'obstructed')">blocked</button>`;
 }
 
 function setDoorFilter(btn, state) {
@@ -2022,9 +2107,10 @@ function renderDoorPanel() {
       sub.textContent = '—';
       return;
     }
-    word.textContent = g.state;
-    word.className = 'word ' + (g.state === 'open' ? 'open' : 'closed');
-    indicator.className = 'indicator ' + (g.state === 'open' ? 'open' : 'closed');
+    const ds = doorState(g.state);
+    word.textContent = ds.label;
+    word.className = 'word ' + ds.tone;
+    indicator.className = 'indicator ' + ds.tone;
     const time = new Date(g.created_at).toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit' });
     const d = new Date(g.created_at).toLocaleDateString('en-GB', { day:'2-digit', month:'2-digit' });
     sub.textContent = `${d} ${time}`;
@@ -2039,14 +2125,14 @@ function renderDoorEventsList() {
   document.getElementById('door-count').textContent = `${shown.length}`;
   document.getElementById('door-events-list').innerHTML = shown.map(e => {
     const t = new Date(e.created_at).toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit' });
-    const isOpen = e.state === 'open';
-    const dotColor = isOpen ? 'var(--alert)' : 'var(--ok)';
+    const ds = doorState(e.state);
+    const dotColor = TONE_COLOR[ds.tone];
     return `
       <div class="event-row">
         <div class="ev-dot" style="background:${dotColor};color:${dotColor}"></div>
         <span class="ev-time">${t}</span>
-        <span class="ev-name">${e.door_name}</span>
-        <span class="ev-room state-${e.state}">${e.state}</span>
+        <span class="ev-name">${esc(e.door_name)}</span>
+        <span class="ev-room state-${ds.tone}">${esc(ds.label)}</span>
       </div>`;
   }).join('') || `<div class="empty-state">No entries</div>`;
 }
@@ -2098,6 +2184,26 @@ function renderNotifySensors() {
     }).join('');
 }
 
+// Garage-Push (Edge Function garage-watch liest sensor_config.garage)
+const GARAGE_DEFAULT = { enabled: true, after_min: 15 };
+const GARAGE_AFTER_OPTIONS = [5, 10, 15, 20, 30, 45, 60];
+
+function renderNotifyGarage() {
+  const cfg = { ...GARAGE_DEFAULT, ...((notifySettings.sensor_config || {}).garage || {}) };
+  document.getElementById('notify-garage').innerHTML = `
+    <div class="set-sensor-row">
+      <div class="set-sensor-left">
+        <input type="checkbox" id="garage-enabled" ${cfg.enabled ? 'checked' : ''}>
+        <span class="set-dot" style="background:var(--alert);color:var(--alert)"></span>
+        <label for="garage-enabled" style="font-size:13px;cursor:pointer;color:var(--text)">Tor offen gelassen</label>
+      </div>
+      <div class="set-sensor-window">
+        nach <select id="garage-after">${GARAGE_AFTER_OPTIONS.map(m =>
+          `<option value="${m}" ${m === cfg.after_min ? 'selected' : ''}>${m} Min</option>`).join('')}</select>
+      </div>
+    </div>`;
+}
+
 function updateArmedBadge() {
   const armed = Object.values(notifySettings.sensor_config || {}).some(v => v.enabled);
   document.getElementById('settings-btn').classList.toggle('armed', armed);
@@ -2118,6 +2224,7 @@ async function loadNotifySettings() {
 
 function openSettings() {
   renderNotifySensors();
+  renderNotifyGarage();
   const keyEl = document.getElementById('pushover-key');
   if (keyEl) keyEl.value = notifySettings.pushover_user_key || '';
   const status = document.getElementById('set-status');
@@ -2174,6 +2281,10 @@ async function saveSettings() {
     const we  = parseInt(document.getElementById(`sw-e-${id}`).value);
     sensor_config[id] = { enabled: cb ? cb.checked : false, window_start: ws, window_end: we };
   });
+  sensor_config.garage = {
+    enabled:   document.getElementById('garage-enabled')?.checked ?? GARAGE_DEFAULT.enabled,
+    after_min: parseInt(document.getElementById('garage-after')?.value) || GARAGE_DEFAULT.after_min,
+  };
 
   const status = document.getElementById('set-status');
   status.className = 'set-status';
@@ -2199,7 +2310,7 @@ async function saveSettings() {
     if (pushover_user_key) {
       const fmt = h => String(h).padStart(2, '0') + ':00';
       const lines = Object.entries(sensor_config)
-        .filter(([, c]) => c.enabled)
+        .filter(([id, c]) => c.enabled && id !== 'garage')
         .map(([id, c]) => {
           const name   = SENSORS[id]?.name ?? id;
           const window = c.window_start === c.window_end
