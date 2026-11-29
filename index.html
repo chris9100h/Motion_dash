@@ -1536,6 +1536,11 @@
         <div id="notify-sensors"></div>
         <div class="set-hint">Same start and end time = all day. Notifications arrive even when the dashboard is closed.</div>
       </div>
+      <div class="set-section">
+        <div class="set-label">Garage</div>
+        <div id="notify-garage"></div>
+        <div class="set-hint">Push, wenn das Tor so lange offen steht (danach alle 30 Min erneut, max. 8×), sofort bei „blockiert“ und noch einmal, wenn es danach wieder zu ist.</div>
+      </div>
       <div class="set-status" id="set-status"></div>
       <button class="set-save" onclick="saveSettings()">Save</button>
     </div>
@@ -2179,6 +2184,26 @@ function renderNotifySensors() {
     }).join('');
 }
 
+// Garage-Push (Edge Function garage-watch liest sensor_config.garage)
+const GARAGE_DEFAULT = { enabled: true, after_min: 15 };
+const GARAGE_AFTER_OPTIONS = [5, 10, 15, 20, 30, 45, 60];
+
+function renderNotifyGarage() {
+  const cfg = { ...GARAGE_DEFAULT, ...((notifySettings.sensor_config || {}).garage || {}) };
+  document.getElementById('notify-garage').innerHTML = `
+    <div class="set-sensor-row">
+      <div class="set-sensor-left">
+        <input type="checkbox" id="garage-enabled" ${cfg.enabled ? 'checked' : ''}>
+        <span class="set-dot" style="background:var(--alert);color:var(--alert)"></span>
+        <label for="garage-enabled" style="font-size:13px;cursor:pointer;color:var(--text)">Tor offen gelassen</label>
+      </div>
+      <div class="set-sensor-window">
+        nach <select id="garage-after">${GARAGE_AFTER_OPTIONS.map(m =>
+          `<option value="${m}" ${m === cfg.after_min ? 'selected' : ''}>${m} Min</option>`).join('')}</select>
+      </div>
+    </div>`;
+}
+
 function updateArmedBadge() {
   const armed = Object.values(notifySettings.sensor_config || {}).some(v => v.enabled);
   document.getElementById('settings-btn').classList.toggle('armed', armed);
@@ -2199,6 +2224,7 @@ async function loadNotifySettings() {
 
 function openSettings() {
   renderNotifySensors();
+  renderNotifyGarage();
   const keyEl = document.getElementById('pushover-key');
   if (keyEl) keyEl.value = notifySettings.pushover_user_key || '';
   const status = document.getElementById('set-status');
@@ -2255,6 +2281,10 @@ async function saveSettings() {
     const we  = parseInt(document.getElementById(`sw-e-${id}`).value);
     sensor_config[id] = { enabled: cb ? cb.checked : false, window_start: ws, window_end: we };
   });
+  sensor_config.garage = {
+    enabled:   document.getElementById('garage-enabled')?.checked ?? GARAGE_DEFAULT.enabled,
+    after_min: parseInt(document.getElementById('garage-after')?.value) || GARAGE_DEFAULT.after_min,
+  };
 
   const status = document.getElementById('set-status');
   status.className = 'set-status';
@@ -2280,7 +2310,7 @@ async function saveSettings() {
     if (pushover_user_key) {
       const fmt = h => String(h).padStart(2, '0') + ':00';
       const lines = Object.entries(sensor_config)
-        .filter(([, c]) => c.enabled)
+        .filter(([id, c]) => c.enabled && id !== 'garage')
         .map(([id, c]) => {
           const name   = SENSORS[id]?.name ?? id;
           const window = c.window_start === c.window_end
