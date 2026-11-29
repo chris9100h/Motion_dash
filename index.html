@@ -1561,7 +1561,25 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
 let currentUser = null;
 let events = [];
 let heatDays = 1;
+
+// Letzte Meldung je Sensor: { presence, at }.
+// Das Sensor-Skript schreibt nur presence=true (kein "Bewegung vorbei"),
+// daher gilt ein Sensor nur so lange als aktiv, wie seine letzte Bewegung
+// jünger als ACTIVE_WINDOW_MS ist. Ein presence=false beendet es sofort.
 const lastState = {};
+const ACTIVE_WINDOW_MS = 2 * 60 * 1000;
+
+function noteSensorState(e) {
+  const prev = lastState[e.sensor_id];
+  if (prev && new Date(prev.at) > new Date(e.created_at)) return;
+  lastState[e.sensor_id] = { presence: e.presence, at: e.created_at };
+}
+
+function isSensorActive(sid) {
+  const st = lastState[sid];
+  if (!st || !st.presence) return false;
+  return Date.now() - new Date(st.at).getTime() < ACTIVE_WINDOW_MS;
+}
 
 // ── Uhr ──────────────────────────────────────────────────────────────────────
 function updateClock() {
@@ -1683,7 +1701,7 @@ function updateSensorCards() {
     const todayEvts  = sensorEvts.filter(e => new Date(e.created_at) >= todayStart);
     const latest     = sensorEvts[0];
 
-    const isActive = lastState[sid] === true;
+    const isActive = isSensorActive(sid);
 
     const row  = document.getElementById(`sc-${id}`);
     const pill = document.getElementById(`pill-${id}`);
@@ -1759,7 +1777,7 @@ function updateMetrics() {
   }
 
   // Overall status
-  const activeCount = Object.values(lastState).filter(v => v === true).length;
+  const activeCount = Object.keys(SENSORS).filter(id => isSensorActive(parseInt(id))).length;
   const led  = document.getElementById('overall-led');
   const word = document.getElementById('overall-word');
   document.getElementById('active-count').textContent = activeCount;
@@ -1900,15 +1918,7 @@ async function loadInitial() {
     .order('created_at', { ascending: false })
     .limit(50);
 
-  if (allLast) {
-    const seen = new Set();
-    allLast.forEach(e => {
-      if (!seen.has(e.sensor_id)) {
-        lastState[e.sensor_id] = e.presence;
-        seen.add(e.sensor_id);
-      }
-    });
-  }
+  if (allLast) allLast.forEach(noteSensorState);
 
   updateMetrics();
   updateSensorCards();
@@ -1938,7 +1948,7 @@ function setConnState(state) {
 
 function handleRealtimeInsert(payload) {
   const e = payload.new;
-  lastState[e.sensor_id] = e.presence;
+  noteSensorState(e);
 
   if (e.presence && !events.some(x => x.id === e.id)) {
     events.unshift(e);
@@ -2008,6 +2018,11 @@ function setupConnectionWatchdog() {
       loadDoorStatus();
     }
   }, 60000);
+
+  // ACTIVE läuft nach ACTIVE_WINDOW_MS ohne neue Meldung ab — Anzeige regelmäßig nachziehen
+  setInterval(() => {
+    if (!document.hidden) { updateSensorCards(); updateMetrics(); }
+  }, 10000);
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
